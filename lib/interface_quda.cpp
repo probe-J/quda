@@ -5019,6 +5019,105 @@ void computeCloverPairForceV2Quda(void *h_force, void **h_x_even, void **h_x_odd
     forceResident = GaugeField();
 }
 
+void applyUQuda(void **h_output, void **h_force, void **h_u, QudaGaugeParam *gauge_param)
+{
+  if (!h_output || !h_force || !h_u || !gauge_param) errorQuda("Invalid null pointer in applyUQuda");
+  checkGaugeParam(gauge_param);
+  for (int d = 0; d < 4; d++) if (gauge_param->X[d] <= 0) errorQuda("Invalid lattice dimension in applyUQuda");
+  if (gauge_param->location != QUDA_CUDA_FIELD_LOCATION)
+    errorQuda("applyUQuda requires CUDA field location");
+  if (gauge_param->gauge_order != QUDA_QDP_GAUGE_ORDER || gauge_param->reconstruct != QUDA_RECONSTRUCT_NO)
+    errorQuda("applyUQuda requires QDP gauge order and no reconstruction");
+
+  GaugeField *u = static_cast<GaugeField *>(createGaugeFieldQuda(h_u, QUDA_VECTOR_GEOMETRY, gauge_param));
+  GaugeField *force = static_cast<GaugeField *>(createGaugeFieldQuda(h_force, QUDA_VECTOR_GEOMETRY, gauge_param));
+  try {
+    quda::applyU(*force, *u);
+    saveGaugeFieldQuda(h_output, force, gauge_param);
+  } catch (...) {
+    destroyGaugeFieldQuda(force);
+    destroyGaugeFieldQuda(u);
+    throw;
+  }
+  destroyGaugeFieldQuda(force);
+  destroyGaugeFieldQuda(u);
+}
+
+void computeCloverPairForceV2QudaSplit(void *h_force, void **h_x_even, void **h_x_odd, void **h_p_even,
+                                       void **h_p_odd, double *coeff, double *epsilon_even,
+                                       double *epsilon_odd, int nvector, QudaGaugeParam *gauge_param,
+                                       QudaInvertParam *inv_param)
+{
+  using namespace quda;
+  if (!h_force || !h_x_even || !h_x_odd || !h_p_even || !h_p_odd || !coeff || !epsilon_even ||
+      !epsilon_odd || !gauge_param || !inv_param || nvector <= 0)
+    errorQuda("Invalid argument in computeCloverPairForceV2QudaSplit");
+  checkGaugeParam(gauge_param);
+  if (!gaugePrecise) errorQuda("No resident gauge field");
+  if (!cloverPrecise) errorQuda("No resident clover field");
+
+  GaugeFieldParam fParam(*gauge_param, h_force, QUDA_ASQTAD_GENERAL_LINKS);
+  GaugeField cpuForce(fParam);
+  fParam.location = QUDA_CUDA_FIELD_LOCATION;
+  fParam.create = gauge_param->overwrite_force ? QUDA_ZERO_FIELD_CREATE : QUDA_COPY_FIELD_CREATE;
+  fParam.field = &cpuForce;
+  fParam.reconstruct = QUDA_RECONSTRUCT_NO;
+  fParam.setPrecision(gauge_param->cuda_prec, true);
+  GaugeField cudaForce(fParam);
+
+  ColorSpinorParam qParam(nullptr, *inv_param, fParam.x, false, QUDA_CUDA_FIELD_LOCATION);
+  qParam.setPrecision(gauge_param->cuda_prec, gauge_param->cuda_prec, true);
+  qParam.create = QUDA_NULL_FIELD_CREATE;
+  qParam.gammaBasis = QUDA_UKQCD_GAMMA_BASIS;
+
+  std::vector<ColorSpinorField> x(nvector), p(nvector);
+  std::vector<double> force_coeff(nvector);
+  std::vector<array<double, 2>> ferm_epsilon(nvector);
+  bool has_hopping = false;
+  bool has_clover = false;
+  for (int i = 0; i < nvector; i++) {
+    if (!h_x_even[i] || !h_x_odd[i] || !h_p_even[i] || !h_p_odd[i])
+      errorQuda("Null spinor pointer in computeCloverPairForceV2QudaSplit");
+    x[i] = ColorSpinorField(qParam);
+    p[i] = ColorSpinorField(qParam);
+    ColorSpinorParam xe(h_x_even[i], *inv_param, fParam.x, true, inv_param->input_location);
+    ColorSpinorParam xo(h_x_odd[i], *inv_param, fParam.x, true, inv_param->input_location);
+    ColorSpinorParam pe(h_p_even[i], *inv_param, fParam.x, true, inv_param->input_location);
+    ColorSpinorParam po(h_p_odd[i], *inv_param, fParam.x, true, inv_param->input_location);
+    ColorSpinorField xe_field(xe), xo_field(xo), pe_field(pe), po_field(po);
+    x[i][QUDA_EVEN_PARITY] = xe_field;
+    x[i][QUDA_ODD_PARITY] = xo_field;
+    p[i][QUDA_EVEN_PARITY] = pe_field;
+    p[i][QUDA_ODD_PARITY] = po_field;
+    force_coeff[i] = coeff[i];
+    ferm_epsilon[i] = {epsilon_even[i], epsilon_odd[i]};
+    has_hopping = has_hopping || coeff[i] != 0.0;
+    has_clover = has_clover || epsilon_even[i] != 0.0 || epsilon_odd[i] != 0.0;
+  }
+
+  auto profile = pushProfile(profileCloverForce, inv_param);
+  GaugeField *oprod = nullptr;
+  if (has_clover) {
+    lat_dim_t r;
+    for (int d = 0; d < 4; d++) r[d] = (d == 0 ? 2 : 1) * (redundant_comms || commDimPartitioned(d));
+    updateExtendedGaugeResident(false, r, profileCloverForce);
+    GaugeFieldParam oprodParam(cudaForce);
+    oprodParam.create = QUDA_ZERO_FIELD_CREATE;
+    oprodParam.geometry = QUDA_TENSOR_GEOMETRY;
+    oprod = new GaugeField(oprodParam);
+  }
+
+  auto x_ref = cvector_ref<const ColorSpinorField>(x);
+  auto p_ref = cvector_ref<const ColorSpinorField>(p);
+  if (has_hopping) computeCloverOprod(cudaForce, *gaugePrecise, x_ref, p_ref, force_coeff);
+  if (has_clover) {
+    computeCloverSigmaOprod(*oprod, x_ref, p_ref, ferm_epsilon);
+    cloverDerivative(cudaForce, *extendedGaugeResident, *oprod, 1.0);
+  }
+  delete oprod;
+  if (gauge_param->return_result_force) cpuForce.copy(cudaForce);
+}
+
 void computeCloverForceQuda(void *h_mom, double dt, void **h_x, void **, double *coeff, double kappa2, double ck,
                             int nvector, double multiplicity, void *, QudaGaugeParam *gauge_param,
                             QudaInvertParam *inv_param)

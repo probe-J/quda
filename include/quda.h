@@ -1556,6 +1556,14 @@ extern "C" {
   void computeCloverPairForceV2Quda(void *h_force, void **h_x_even, void **h_x_odd, void **h_p_even, void **h_p_odd,
                                     double *coeff, double *epsilon_even, double *epsilon_odd, int nvector,
                                     QudaGaugeParam *gauge_param, QudaInvertParam *inv_param);
+  /** Apply a resident-compatible general-link force by left multiplying with U. */
+  void applyUQuda(void **h_output, void **h_force, void **h_u, QudaGaugeParam *gauge_param);
+
+  /** Compute clover pair force while skipping coefficient-zero hopping or clover terms. */
+  void computeCloverPairForceV2QudaSplit(void *h_force, void **h_x_even, void **h_x_odd, void **h_p_even, void **h_p_odd,
+                                         double *coeff, double *epsilon_even, double *epsilon_odd, int nvector,
+                                         QudaGaugeParam *gauge_param, QudaInvertParam *inv_param);
+
   /**
    * Compute the clover force contributions from a set of partial
    * fractions stemming from a rational approximation suitable for use
